@@ -16,17 +16,34 @@ const WithdrawRequestSchema = new Schema(
       required: true,
     },
 
-    // 🏦 Wallet address
-    walletAddress: {
+    // 💳 Kis platform par bhejna hai (bkash / nagad / rocket / upay)
+    method: {
       type: String,
-      required: true,
+      enum: ["", "bkash", "nagad", "rocket", "upay"],
+      default: "",
     },
 
-    // 🌐 Network (from frontend)
+    // 📱 Mobile wallet details (user ne wallet page me khud set kiye)
+    walletName: {
+      type: String,
+      default: "",
+    },
+
+    walletNumber: {
+      type: String,
+      default: "",
+    },
+
+    // 🏦 Purane (USDT) requests ke liye - ab naye requests me required nahi
+    walletAddress: {
+      type: String,
+      default: "",
+    },
+
     network: {
       type: String,
-      enum: ["BEP20", "TRC20"],
-      required: true,
+      enum: ["", "BEP20", "TRC20"],
+      default: "",
     },
 
     // 🧾 Invitation code (for admin reference)

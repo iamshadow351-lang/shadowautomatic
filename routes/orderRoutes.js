@@ -1,4 +1,3 @@
-
 // backend/routes/orderRoutes.js
 
 const express = require("express");
@@ -11,6 +10,7 @@ const auth = require("../middleware/authMiddleware");
 const {
     createOrder,
     getOrdersByPlatform,
+    getTaskOrders,
     getOrderRecords,
     submitOrder
 } = require("../controllers/orderController");
@@ -71,8 +71,9 @@ router.post(
 
 
 // ============================================
-// ADMIN → CSV ORDER UPLOAD
+// ADMIN → CSV TASK UPLOAD
 // Field name: csvFile
+// CSV me platform column me sirf "task" likhna hai (ya column hi na do)
 // ============================================
 
 router.post(
@@ -96,6 +97,23 @@ router.get(
     "/platform/:platform",
     auth,
     getOrdersByPlatform
+);
+
+
+// ============================================
+// USER → GET ALL TASKS (platform-less)
+//
+// Example:
+// GET /api/orders/tasks
+//
+// Saare platforms ke active orders ek list me.
+// Platform-wise route upar backward compatibility ke liye rakha hai.
+// ============================================
+
+router.get(
+    "/tasks",
+    auth,
+    getTaskOrders
 );
 
 

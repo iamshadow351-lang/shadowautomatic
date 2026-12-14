@@ -9,7 +9,9 @@ const UserSchema = new mongoose.Schema(
       trim: true
     },
 
-    // email: optional. Field hamesha rahegi (na ho to ""), unique sirf tab jab bhara ho
+    // email + phone: dono signup me required (old users ki wajah se schema level
+    // par required nahi rakha; signup controller me enforce hota hai).
+    // Unique sirf tab jab bhara ho (neeche partial index).
     email: {
       type: String,
       trim: true,
@@ -17,7 +19,6 @@ const UserSchema = new mongoose.Schema(
       default: ""
     },
 
-    // phone: optional
     phone: {
       type: String,
       trim: true,
@@ -78,12 +79,22 @@ const UserSchema = new mongoose.Schema(
     totalBalance: { type: Number, default: 0 },
     todayProfit: { type: Number, default: 0 },
 
+    // Din badalne (12 baje) par todayProfit reset hota hai:
+    // todayProfitDate = jis din ka todayProfit hai (YYYY-MM-DD),
+    // yesterdayProfit = kal ka profit, orderProfit = total order profit (kabhi reset nahi hota)
+    todayProfitDate: { type: String, default: "" },
+    yesterdayProfit: { type: Number, default: 0 },
+    orderProfit: { type: Number, default: 0 },
+
     // Lucky Spin rewards yahan add hote hain (WalletManagement ka Reward account)
     rewardBalance: { type: Number, default: 0 },
 
     // Total approved deposits (optional cache). Agar deposit approve hone par yahan $inc karoge
     // to bhi theek, nahi karoge to Lucky Spin DepositRequest se khud total nikal leta hai.
     totalDeposits: { type: Number, default: 0 },
+
+    // Credit score (Home page par dikhta hai). Naye account = 100, admin edit kar sakta hai.
+    creditScore: { type: Number, default: 100 },
 
     /* ================= KYC (VIP 1 unlock) ================= */
     // KYC approve hone par "approved" set karna -> user VIP 1 ban jayega
@@ -133,6 +144,73 @@ const UserSchema = new mongoose.Schema(
         type: String,
         default: ""
       }
+    },
+
+    /* ================= WITHDRAWAL DETAILS (MOBILE WALLET) ================= */
+    // User khud set karta hai: Name (mobile wallet se match), Number, Withdraw Password
+    withdrawalDetails: {
+      name: {
+        type: String,
+        default: "",
+        trim: true,
+        maxlength: 50
+      },
+      number: {
+        type: String,
+        default: "",
+        trim: true
+      }
+    },
+
+    // Withdraw password ka bcrypt hash. select:false = kisi query me
+    // by default nahi aata (admin users list me bhi leak nahi hoga).
+    withdrawPasswordHash: {
+      type: String,
+      select: false
+    },
+
+    // Platform-wise withdrawal wallets (bKash / Nagad / Rocket / Upay).
+    // Har platform ka apna name + number + withdraw password (bcrypt hash).
+    // Upar ka withdrawalDetails / withdrawPasswordHash purane users ke liye (legacy) rakha hai.
+    withdrawalWallets: {
+      type: [
+        {
+          _id: false,
+          method: {
+            type: String,
+            enum: ["bkash", "nagad", "rocket", "upay"],
+            required: true
+          },
+          name: {
+            type: String,
+            default: "",
+            trim: true,
+            maxlength: 50
+          },
+          number: {
+            type: String,
+            default: "",
+            trim: true
+          },
+          passwordHash: {
+            type: String,
+            select: false
+          },
+          createdAt: {
+            type: Date,
+            default: Date.now
+          }
+        }
+      ],
+      default: []
+    },
+
+    /* ================= WITHDRAW LOCK (ADMIN CONTROL) ================= */
+    // Admin panel ke "Withdraw System" section se lock / unlock hota hai.
+    // true = user withdraw nahi kar sakta
+    withdrawLocked: {
+      type: Boolean,
+      default: false
     },
 
     /* ================= ADMIN FLAGS ================= */
@@ -201,6 +279,52 @@ UserSchema.index(
     }
   }
 );
+
+/* ==================================================
+   WITHDRAWAL WALLETS HELPER (platform-wise)
+   Returns [{ method, name, number, createdAt, passwordHash, legacy? }]
+   passwordHash tabhi hoga jab query me +withdrawPasswordHash /
+   +withdrawalWallets.passwordHash select kiya ho.
+   Purane users ka single withdrawalDetails neeche wale platform ke under maana jata hai
+   (jo platform sach me ho wo yahan likho).
+================================================== */
+
+const LEGACY_WITHDRAW_METHOD = "bkash";
+
+UserSchema.methods.getWithdrawWallets = function () {
+  const out = [];
+
+  (this.withdrawalWallets || []).forEach((w) => {
+    if (!w || !w.number) return;
+    out.push({
+      method: w.method,
+      name: w.name || "",
+      number: w.number || "",
+      createdAt: w.createdAt,
+      passwordHash: w.passwordHash
+    });
+  });
+
+  // Purana single wallet (migration ke bina bhi chalta rahe)
+  const d = this.withdrawalDetails;
+  if (
+    d &&
+    d.number &&
+    this.withdrawPasswordHash &&
+    !out.some((w) => w.method === LEGACY_WITHDRAW_METHOD)
+  ) {
+    out.push({
+      method: LEGACY_WITHDRAW_METHOD,
+      name: d.name || "",
+      number: d.number || "",
+      createdAt: undefined,
+      passwordHash: this.withdrawPasswordHash,
+      legacy: true
+    });
+  }
+
+  return out;
+};
 
 /* ==================================================
    AUTO SYNC: isAdmin ↔ role

@@ -1,13 +1,17 @@
-
 // backend/models/Order.js
 const mongoose = require("mongoose");
 
 const OrderSchema = new mongoose.Schema(
   {
-    // ================= PLATFORM =================
+    // ================= TASK TYPE =================
+    // Ab saare orders "task" hain.
+    // amazon / alibaba / aliexpress sirf purane orders ke liye allowed
+    // hain (DB me jo pehle se bane hue hain), taaki unhe save/submit
+    // karte waqt validation error na aaye. Naye orders hamesha "task".
     platform: {
       type: String,
-      enum: ["amazon", "alibaba", "aliexpress"],
+      enum: ["task", "amazon", "alibaba", "aliexpress"],
+      default: "task",
       required: true
     },
 
@@ -173,7 +177,7 @@ OrderSchema.index({
   createdAt: -1
 });
 
-// Efficient platform-wise active order fetching
+// Efficient task / platform-wise active order fetching
 OrderSchema.index({
   assignedTo: 1,
   platform: 1,

@@ -1,9 +1,15 @@
-
 // backend/controllers/orderController.js
 
 const mongoose = require("mongoose");
 const Order = require("../models/Order");
 const User = require("../models/User");
+const { getDayKey, getYesterdayKey } = require("../utils/dayKey");
+
+// ======================================================
+// ALLOWED PLATFORM VALUES
+// Naye orders sirf "task". Baaki purane orders ke liye.
+// ======================================================
+const ALLOWED_PLATFORMS = ["task", "amazon", "alibaba", "aliexpress"];
 
 // ======================================================
 // HELPER: BUILD IMAGE URL
@@ -17,6 +23,14 @@ const buildFileUrl = (req, filename) => {
 
   return `${req.protocol}://${req.get("host")}/uploads/orders/${filename}`;
 };
+
+// ======================================================
+// HELPER: ROUND MONEY TO 4 DECIMALS
+// Floating-point errors (418.51279999999997 vs 418.5128)
+// se galat "insufficient balance" na aaye.
+// ======================================================
+const roundMoney = (value) =>
+  Math.round((Number(value || 0) + Number.EPSILON) * 10000) / 10000;
 
 // ======================================================
 // HELPER: FORMAT ORDER IMAGES
@@ -45,7 +59,6 @@ const formatOrderImages = (req, order) => {
 exports.createOrder = async (req, res) => {
   try {
     const {
-      platform,
       title,
       amount,
       commission,
@@ -54,25 +67,25 @@ exports.createOrder = async (req, res) => {
       nickname
     } = req.body;
 
+    // Platform ab optional hai, default "task"
+    const platform = (req.body.platform || "task")
+      .toString()
+      .trim()
+      .toLowerCase();
+
     // Validate required fields
-    if (!platform || !title || amount === undefined || !nickname) {
+    if (!title || amount === undefined || !nickname) {
       return res.status(400).json({
         success: false,
-        message: "platform, title, amount and nickname are required"
+        message: "title, amount and nickname are required"
       });
     }
 
     // Validate platform
-    const allowedPlatforms = [
-      "amazon",
-      "alibaba",
-      "aliexpress"
-    ];
-
-    if (!allowedPlatforms.includes(platform)) {
+    if (!ALLOWED_PLATFORMS.includes(platform)) {
       return res.status(400).json({
         success: false,
-        message: "Invalid platform"
+        message: "Invalid task type"
       });
     }
 
@@ -143,9 +156,8 @@ exports.createOrder = async (req, res) => {
       }
     }
 
-    // ORDER INDEX PER USER + PLATFORM
+    // ORDER INDEX PER USER (saare tasks ek hi sequence me)
     const lastOrder = await Order.findOne({
-      platform,
       assignedTo
     }).sort({ orderIndex: -1 });
 
@@ -213,13 +225,7 @@ exports.getOrdersByPlatform = async (req, res) => {
   try {
     const platform = req.params.platform;
 
-    const allowedPlatforms = [
-      "amazon",
-      "alibaba",
-      "aliexpress"
-    ];
-
-    if (!allowedPlatforms.includes(platform)) {
+    if (!ALLOWED_PLATFORMS.includes(platform)) {
       return res.status(400).json({
         success: false,
         message: "Invalid platform"
@@ -250,6 +256,51 @@ exports.getOrdersByPlatform = async (req, res) => {
 
   } catch (err) {
     console.error("getOrdersByPlatform error:", err);
+
+    return res.status(500).json({
+      success: false,
+      message: "Server error"
+    });
+  }
+};
+
+// ======================================================
+// USER: GET ALL TASKS (platform-less)
+// GET /api/orders/tasks
+//
+// Frontend ab platform nahi dikhata, sab "Task" hai.
+// Saare platforms ke active orders ek hi list me aate hain.
+// Order: purane Amazon -> Alibaba -> AliExpress orders pehle,
+// phir naye "task" orders; har group ke andar orderIndex ke hisab se.
+// `platform` field response me rehta hai taaki frontend VIP tier
+// decide kar sake (user ko naam nahi dikhta).
+// ======================================================
+const PLATFORM_ORDER = ["amazon", "alibaba", "aliexpress", "task"];
+
+exports.getTaskOrders = async (req, res) => {
+  try {
+    const userId = req.user.id;
+
+    const orders = await Order.find({
+      status: "active",
+      assignedTo: userId,
+      recordStatus: { $nin: ["completed", "failed"] }
+    }).lean();
+
+    orders.sort((a, b) => {
+      const pa = PLATFORM_ORDER.indexOf(a.platform);
+      const pb = PLATFORM_ORDER.indexOf(b.platform);
+      if (pa !== pb) return pa - pb;
+      return (a.orderIndex || 0) - (b.orderIndex || 0);
+    });
+
+    return res.json({
+      success: true,
+      orders: orders.map(order => formatOrderImages(req, order))
+    });
+
+  } catch (err) {
+    console.error("getTaskOrders error:", err);
 
     return res.status(500).json({
       success: false,
@@ -444,9 +495,12 @@ exports.submitOrder = async (req, res) => {
 
       // Always calculate using database values.
       // Never trust amount or commission sent by frontend.
-      const requiredAmount = Number(order.amount || 0);
-      const availableBalance = Number(
-        currentUser.totalBalance || 0
+      const requiredAmount = roundMoney(order.amount);
+      // Available balance = totalBalance + rewardBalance
+      // (frontend bhi dono jodkar dikhata hai, isliye mismatch nahi hoga)
+      const availableBalance = roundMoney(
+        Number(currentUser.totalBalance || 0) +
+        Number(currentUser.rewardBalance || 0)
       );
 
       const commission = Number(
@@ -457,8 +511,9 @@ exports.submitOrder = async (req, res) => {
       // INSUFFICIENT BALANCE
       // ==============================
       if (availableBalance < requiredAmount) {
-        const balanceGap =
-          requiredAmount - availableBalance;
+        const balanceGap = roundMoney(
+          requiredAmount - availableBalance
+        );
 
         order.recordStatus = "incomplete";
         order.incompleteReason = "insufficient_balance";
@@ -520,6 +575,30 @@ exports.submitOrder = async (req, res) => {
 
       await order.save({ session });
 
+      // Naya din shuru hua ho (12 baje ke baad) to todayProfit pehle 0 karo.
+      // Purana todayProfit "yesterdayProfit" me chala jata hai (agar wo kal ka tha).
+      const todayKey = getDayKey();
+      const fresh = await User.findById(currentUser._id)
+        .select("todayProfit todayProfitDate")
+        .session(session);
+
+      if (fresh && fresh.todayProfitDate !== todayKey) {
+        await User.updateOne(
+          { _id: currentUser._id },
+          {
+            $set: {
+              yesterdayProfit:
+                fresh.todayProfitDate === getYesterdayKey()
+                  ? Number(fresh.todayProfit || 0)
+                  : 0,
+              todayProfit: 0,
+              todayProfitDate: todayKey
+            }
+          },
+          { session }
+        );
+      }
+
       // Credit commission exactly once.
       const updatedUser = await User.findByIdAndUpdate(
         currentUser._id,
@@ -527,6 +606,7 @@ exports.submitOrder = async (req, res) => {
           $inc: {
             totalBalance: commission,
             todayProfit: commission,
+            orderProfit: commission,
             totalOrders: 1
           },
           $set: {
@@ -548,6 +628,7 @@ exports.submitOrder = async (req, res) => {
         type: "completed",
         balance: updatedUser.totalBalance,
         todayProfit: updatedUser.todayProfit,
+        orderProfit: updatedUser.orderProfit,
         totalOrders: updatedUser.totalOrders,
         commission,
         order: formatOrderImages(
@@ -597,6 +678,7 @@ exports.submitOrder = async (req, res) => {
       message: "Order completed successfully",
       balance: outcome.balance,
       todayProfit: outcome.todayProfit,
+      orderProfit: outcome.orderProfit,
       totalOrders: outcome.totalOrders,
       commission: outcome.commission,
       order: outcome.order

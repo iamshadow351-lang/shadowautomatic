@@ -6,7 +6,13 @@ const {
   requestWithdraw,
   approveWithdraw,
   rejectWithdraw,
+  getWithdrawStatus,
 } = require("../controllers/withdrawController");
+
+const {
+  getWithdrawSystemUsers,
+  setWithdrawLock,
+} = require("../controllers/adminController");
 
 const User = require("../models/User");
 const WithdrawRequest = require("../models/WithdrawRequest");
@@ -16,6 +22,21 @@ const WithdrawRequest = require("../models/WithdrawRequest");
  * POST /api/withdraw/request
  */
 router.post("/request", auth, requestWithdraw);
+
+/**
+ * USER → Withdraw lock status (Home page popup se pehle check)
+ * GET /api/withdraw/status
+ */
+router.get("/status", auth, getWithdrawStatus);
+
+/**
+ * ADMIN PANEL → Withdraw System (lock / unlock per user)
+ * GET /api/withdraw/system/users
+ * PUT /api/withdraw/system/users/:id/lock   body: { locked: true | false }
+ * (Admin panel ke baaki /admin/... routes ki tarah - admin panel login flag se chalta hai)
+ */
+router.get("/system/users", getWithdrawSystemUsers);
+router.put("/system/users/:id/lock", setWithdrawLock);
 
 /**
  * ADMIN → Get all withdraw requests

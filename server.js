@@ -1,4 +1,3 @@
-
 // ================================
 //              IMPORTS
 // ================================
@@ -63,6 +62,12 @@ const agentRoutes = require("./routes/agentRoutes");
 // USDT Deposit Routes
 const usdtDepositRoutes = require("./routes/usdtDepositRoutes");
 
+// Mobile Wallet Deposit Routes (bKash / Nagad / Rocket / Upay)
+const mobileDepositRoutes = require("./routes/mobileDepositRoutes");
+
+// SMS Gateway (Android forwarder app) Routes: bKash / Nagad auto-verify
+const gatewayRoutes = require("./routes/gatewayRoutes");
+
 // ================================
 //           INITIALIZE APP
 // ================================
@@ -92,7 +97,17 @@ app.use(
 // ================================
 //             BODY PARSER
 // ================================
-app.use(express.json({ limit: "10mb" }));
+app.use(
+  express.json({
+    limit: "10mb",
+    // Gateway ki HMAC signature RAW body par banti hai, isliye sirf /api/gateway ka raw body rakho
+    verify: (req, res, buf) => {
+      if (req.originalUrl && req.originalUrl.startsWith("/api/gateway")) {
+        req.rawBody = buf;
+      }
+    },
+  })
+);
 app.use(express.urlencoded({ limit: "10mb", extended: true }));
 
 // ================================
@@ -162,6 +177,12 @@ app.use("/api/agent", agentRoutes);
 // USDT Deposit API
 app.use("/api/usdt-deposit", usdtDepositRoutes);
 
+// Mobile Wallet Deposit API (payment numbers + TXID deposits)
+app.use("/api/mobile-deposit", mobileDepositRoutes);
+
+// SMS Gateway API (Android app: sms-webhook + heartbeat)
+app.use("/api/gateway", gatewayRoutes);
+
 // ================================
 //             HEALTH CHECK
 // ================================
@@ -227,6 +248,10 @@ const startServer = async () => {
 
     console.log("✅ USDT Deposit Scanner initialized");
 
+    // Mobile deposit jobs: expire + auto-verify timeout (har minute)
+    require("./jobs/mobileDepositJobs").startMobileDepositJobs();
+    console.log("✅ Mobile Deposit jobs initialized");
+
     // Initialize Socket.IO
     initializeSocket(httpServer);
 
@@ -237,6 +262,8 @@ const startServer = async () => {
       console.log("✅ Agent API: /api/agent");
       console.log("✅ Support API: /api/support");
       console.log("✅ USDT Deposit API: /api/usdt-deposit");
+      console.log("✅ Mobile Deposit API: /api/mobile-deposit");
+      console.log("✅ SMS Gateway API: /api/gateway");
       console.log("✅ USDT Scanner: Running");
       console.log("✅ Support Socket.IO: initialized");
     });

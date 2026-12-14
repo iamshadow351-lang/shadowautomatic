@@ -1,10 +1,23 @@
+// backend/controllers/orderCsvController.js
+//
+// CSV format (ab platform ki jagah sirf "task"):
+//
+// platform,title,amount,commission,totalProfit,orderType,image,images
+// task,Wireless Earbuds,120,4.8,4.8,single,earbuds.jpg,
+// task,Combo Pack,300,12,12,combine,,a.jpg,b.jpg
+//
+// `platform` column optional hai. Khali ho ya na ho to "task" maana jayega.
+// Agar likha ho to sirf "task" allowed hai
+// (purane amazon / alibaba / aliexpress bhi chalenge, backward compatibility ke liye).
+
 const csv = require("csvtojson");
 const Order = require("../models/Order");
 const User = require("../models/User");
 
+const ALLOWED_PLATFORMS = ["task", "amazon", "alibaba", "aliexpress"];
+
 exports.uploadCsvController = async (req, res) => {
   try {
-
     const { nickname } = req.body;
 
     if (!nickname || nickname.trim() === "") {
@@ -21,7 +34,7 @@ exports.uploadCsvController = async (req, res) => {
       });
     }
 
-    // 🔥 FIND USER BY NICKNAME
+    // FIND USER BY NICKNAME
     const user = await User.findOne({
       nickname: nickname.trim()
     });
@@ -33,7 +46,6 @@ exports.uploadCsvController = async (req, res) => {
       });
     }
 
-    // 🔥 NEW MAIN SYSTEM
     const assignedTo = user._id;
 
     const rows = await csv().fromFile(req.file.path);
@@ -45,80 +57,128 @@ exports.uploadCsvController = async (req, res) => {
       });
     }
 
-    const platform = rows[0].platform;
+    // ============================================
+    // VALIDATE + PREPARE ALL ROWS FIRST
+    // Koi bhi row galat ho to kuch bhi save nahi hota,
+    // taaki half upload na ho.
+    // ============================================
+    const docs = [];
 
-    if (!platform) {
-      return res.status(400).json({
-        success: false,
-        message: "Platform missing in CSV"
-      });
-    }
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const line = i + 2; // header line = 1
 
-    // 🔥 ORDER INDEX PER USER + PLATFORM
-    const lastOrder = await Order.findOne({
-      platform,
-      assignedTo
-    }).sort({ orderIndex: -1 });
+      const platform = (row.platform || "task")
+        .toString()
+        .trim()
+        .toLowerCase();
 
-    let orderIndex =
-      lastOrder ? lastOrder.orderIndex + 1 : 1;
+      if (!ALLOWED_PLATFORMS.includes(platform)) {
+        return res.status(400).json({
+          success: false,
+          message: `Row ${line}: invalid value "${row.platform}". Use "task".`
+        });
+      }
 
-    // 🔥 CREATE CSV ORDERS
-    for (const row of rows) {
+      if (!row.title || !String(row.title).trim()) {
+        return res.status(400).json({
+          success: false,
+          message: `Row ${line}: title is missing`
+        });
+      }
 
-      await Order.create({
+      const amount = Number(row.amount);
+      const commission = Number(row.commission || 0);
+      const totalProfit = Number(
+        row.totalProfit !== undefined && row.totalProfit !== ""
+          ? row.totalProfit
+          : commission
+      );
 
-        platform: row.platform,
+      if (
+        !Number.isFinite(amount) || amount <= 0 ||
+        !Number.isFinite(commission) || commission < 0 ||
+        !Number.isFinite(totalProfit) || totalProfit < 0
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: `Row ${line}: invalid amount or commission`
+        });
+      }
 
-        title: row.title,
+      const orderType = (row.orderType || "single")
+        .toString()
+        .trim()
+        .toLowerCase();
 
-        amount: Number(row.amount),
+      if (!["single", "combine"].includes(orderType)) {
+        return res.status(400).json({
+          success: false,
+          message: `Row ${line}: invalid orderType`
+        });
+      }
 
-        commission: Number(
-          row.commission || 0
-        ),
-
-        totalProfit: Number(
-          row.totalProfit ||
-          row.commission ||
-          0
-        ),
-
-        orderType:
-          row.orderType || "single",
-
-        // 🔥 NEW MAIN SYSTEM
+      docs.push({
+        platform,
+        title: String(row.title).trim(),
+        amount,
+        commission,
+        totalProfit,
+        orderType,
         assignedTo,
-
-        // images
         image: row.image || "",
-
         images: row.images
           ? row.images
               .split(",")
-              .map(i => i.trim())
+              .map(img => img.trim())
               .filter(Boolean)
-          : [],
+          : []
+      });
+    }
 
+    // ============================================
+    // ORDER INDEX PER USER (saare tasks ek hi sequence me)
+    // ============================================
+    const lastOrder = await Order.findOne({
+      assignedTo
+    }).sort({ orderIndex: -1 });
+
+    let orderIndex = lastOrder ? lastOrder.orderIndex + 1 : 1;
+
+    // ============================================
+    // CREATE TASK ORDERS
+    // ============================================
+    for (const doc of docs) {
+      await Order.create({
+        ...doc,
         orderIndex: orderIndex++,
 
+        // availability
         status: "active",
+
+        // history status
+        recordStatus: "available",
+        incompleteReason: "",
+        availableBalanceAtAttempt: 0,
+        balanceGap: 0,
+        lastAttemptAt: null,
+        incompleteAt: null,
+        completedAt: null,
+        submissionCount: 0
       });
     }
 
     return res.json({
       success: true,
-      message: "CSV orders uploaded successfully"
+      message: `${docs.length} tasks uploaded successfully`
     });
 
   } catch (err) {
-
     console.error("CSV upload error:", err);
 
     return res.status(500).json({
       success: false,
       message: "CSV upload failed"
     });
-
   }
 };

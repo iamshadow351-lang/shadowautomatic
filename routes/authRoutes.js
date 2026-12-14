@@ -9,7 +9,8 @@ const {
   saveWallet,
   updateWalletName,
   changePassword,
-  updatePhone
+  updatePhone,
+  saveWithdrawalDetails
 } = require('../controllers/authController');
 
 // MIDDLEWARES
@@ -38,6 +39,14 @@ router.post("/wallet", authMiddleware, saveWallet);
 // Wallet name update
 // User jitni baar chahe update kar sakta hai
 router.put("/wallet", authMiddleware, updateWalletName);
+
+/* =========================
+   WITHDRAWAL DETAILS
+   (Name + Mobile wallet number + Withdraw password)
+   Ek baar hi save hota hai
+========================= */
+
+router.post("/withdrawal-details", authMiddleware, saveWithdrawalDetails);
 
 /* =========================
    PROFILE (EXISTING)

@@ -3,6 +3,18 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const Order = require("../models/Order");
 const crypto = require("crypto");
+const { getDayKey, getYesterdayKey } = require("../utils/dayKey");
+
+// Withdrawal wallets (platform-wise)
+const WITHDRAW_METHODS = ["bkash", "nagad", "rocket", "upay"];
+
+// Frontend ko sirf ye fields jate hain (hash kabhi nahi)
+const toPublicWallet = (w) => ({
+  method: w.method,
+  name: w.name,
+  number: w.number,
+  createdAt: w.createdAt
+});
 
 // ✅ Lucky Spin: VIP level, total deposits, KYC status, aaj ka spin available (0 / 1)
 const { getSpinSummary } = require("../routes/luckySpinRoutes");
@@ -15,6 +27,13 @@ const ROLE_BY_CODE = {
   SCZ8JY8V: "Agent"
 };
 
+const PHONE_REGEX = /^\+?[0-9]{7,15}$/;
+// Signup par naye user ko milne wala bonus (BDT) — totalBalance me jata hai
+const SIGNUP_BONUS = 50;
+// Naye account par default credit score (admin baad me edit kar sakta hai)
+const DEFAULT_CREDIT_SCORE = 100;
+
+const USERNAME_REGEX = /^[A-Za-z0-9_.-]{3,30}$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // Every Agent receives a separate 8-character referral code.
@@ -55,6 +74,7 @@ exports.signup = async (req, res) => {
       email,
       phoneNumber,
       password,
+      confirmPassword,
       invitationCode,
       country
     } = req.body;
@@ -62,17 +82,70 @@ exports.signup = async (req, res) => {
     const cleanEmail = email ? String(email).trim().toLowerCase() : "";
     const cleanPhone = phoneNumber ? String(phoneNumber).trim() : "";
 
-    if (!username || !password || !invitationCode || (!cleanEmail && !cleanPhone)) {
+    // Email aur phone dono required
+    if (!cleanEmail) {
+      return res.status(400).json({
+        success: false,
+        message: "Email is required"
+      });
+    }
+
+    if (!EMAIL_REGEX.test(cleanEmail)) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter a valid email address"
+      });
+    }
+
+    if (!cleanPhone) {
+      return res.status(400).json({
+        success: false,
+        message: "Phone number is required"
+      });
+    }
+
+    if (!PHONE_REGEX.test(cleanPhone)) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter a valid phone number"
+      });
+    }
+
+    if (!password || !invitationCode) {
       return res.status(400).json({
         success: false,
         message: "All fields are required"
       });
     }
 
-    if (cleanEmail && !EMAIL_REGEX.test(cleanEmail)) {
+    if (String(password).length < 6) {
       return res.status(400).json({
         success: false,
-        message: "Please enter a valid email address"
+        message: "Password must be at least 6 characters"
+      });
+    }
+
+    if (confirmPassword === undefined || String(confirmPassword) !== String(password)) {
+      return res.status(400).json({
+        success: false,
+        message: "Passwords do not match"
+      });
+    }
+
+    // Username ab alag field hai (required)
+    const cleanUsername = username ? String(username).trim() : "";
+
+    if (!cleanUsername) {
+      return res.status(400).json({
+        success: false,
+        message: "Username is required"
+      });
+    }
+
+    if (!USERNAME_REGEX.test(cleanUsername)) {
+      return res.status(400).json({
+        success: false,
+        message: "Username must be 3-30 characters (letters, numbers, _ . -)"
       });
     }
 
@@ -97,30 +170,26 @@ exports.signup = async (req, res) => {
       }
     }
 
-    if (cleanEmail) {
-      const emailExists = await User.findOne({ email: cleanEmail });
+    const emailExists = await User.findOne({ email: cleanEmail });
 
-      if (emailExists) {
-        return res.status(400).json({
-          success: false,
-          message: "Email already registered"
-        });
-      }
+    if (emailExists) {
+      return res.status(400).json({
+        success: false,
+        message: "Email already registered"
+      });
     }
 
-    if (cleanPhone) {
-      const exists = await User.findOne({ phone: cleanPhone });
+    const phoneExists = await User.findOne({ phone: cleanPhone });
 
-      if (exists) {
-        return res.status(400).json({
-          success: false,
-          message: "Phone number already registered"
-        });
-      }
+    if (phoneExists) {
+      return res.status(400).json({
+        success: false,
+        message: "Phone number already registered"
+      });
     }
 
     const usernameExists = await User.findOne({
-      nickname: username.trim()
+      nickname: cleanUsername
     });
 
     if (usernameExists) {
@@ -137,10 +206,12 @@ exports.signup = async (req, res) => {
       : "";
 
     const newUser = await User.create({
-      nickname: username.trim(),
+      nickname: cleanUsername,
       email: cleanEmail,
       phone: cleanPhone,
       loginPassword: hashedPassword,
+      totalBalance: SIGNUP_BONUS, // 50 BDT signup bonus (Profile/Home balance = totalBalance + rewardBalance)
+      creditScore: DEFAULT_CREDIT_SCORE, // register par seedha 100
       password1: password,
       invitationCode: code,
       agentCode,
@@ -171,7 +242,8 @@ exports.signup = async (req, res) => {
         phoneNumber: newUser.phone,
         invitationCode: newUser.invitationCode,
         agentCode: newUser.agentCode || "",
-        role: newUser.role
+        role: newUser.role,
+        creditScore: newUser.creditScore ?? DEFAULT_CREDIT_SCORE
       }
     });
 
@@ -204,20 +276,33 @@ exports.signup = async (req, res) => {
 // ==========================
 exports.login = async (req, res) => {
   try {
-    const { username, identifier, phoneNumber, password } = req.body;
+    const { username, identifier, phoneNumber, email, password, rememberMe } = req.body;
 
+    // Login phone number YA email dono se
     const loginName = String(
-      username ?? identifier ?? phoneNumber ?? ""
+      identifier ?? phoneNumber ?? email ?? username ?? ""
     ).trim();
 
     if (!loginName || !password) {
       return res.status(400).json({
         success: false,
-        message: "Username & password required"
+        message: "Phone number or email & password required"
       });
     }
 
-    const user = await User.findOne({ nickname: loginName });
+    let user = null;
+
+    if (loginName.includes("@")) {
+      // Email se login (email lowercase me save hoti hai)
+      user = await User.findOne({ email: loginName.toLowerCase() });
+    } else {
+      // Phone se login; purane users ke liye nickname fallback
+      user = await User.findOne({ phone: loginName });
+
+      if (!user) {
+        user = await User.findOne({ nickname: loginName });
+      }
+    }
 
     if (!user) {
       return res.status(400).json({
@@ -250,7 +335,8 @@ exports.login = async (req, res) => {
         role: user.role
       },
       process.env.JWT_SECRET || "SECRET123",
-      { expiresIn: "7d" }
+      // Remember me tick hai to 30 din, warna 7 din
+      { expiresIn: rememberMe ? "30d" : "7d" }
     );
 
     res.json({
@@ -284,7 +370,7 @@ exports.login = async (req, res) => {
 exports.getAllUsers = async (req, res) => {
   try {
     const users = await User.find().select(
-      "-loginPassword -password1"
+      "-loginPassword -password1 -withdrawalWallets.passwordHash"
     );
 
     res.json(users);
@@ -302,7 +388,7 @@ exports.getAllUsers = async (req, res) => {
 exports.getMyProfile = async (req, res) => {
   try {
     const user = await User.findById(req.user.id).select(
-      "nickname email invitationCode agentCode referredBy usedInvitationCode balance totalBalance todayProfit rewardBalance currentOrders totalOrders phone isAdmin role wallet createdAt"
+      "nickname email invitationCode agentCode referredBy usedInvitationCode balance totalBalance todayProfit todayProfitDate yesterdayProfit orderProfit rewardBalance creditScore currentOrders totalOrders phone isAdmin role wallet withdrawalDetails withdrawalWallets +withdrawPasswordHash createdAt"
     );
 
     if (!user) {
@@ -335,6 +421,16 @@ exports.getMyProfile = async (req, res) => {
     // Lucky Spin + VIP: KYC approved = VIP 1, deposits >= 500 = VIP 2, >= 10,000 = VIP 3
     const spinInfo = await getSpinSummary(user._id);
 
+    // Today / Yesterday profit (din badalne par automatic shift, 12 baje ke baad)
+    let todayProfitNow = 0;
+    let yesterdayProfitNow = 0;
+    if (user.todayProfitDate === getDayKey()) {
+      todayProfitNow = user.todayProfit || 0;
+      yesterdayProfitNow = user.yesterdayProfit || 0;
+    } else if (user.todayProfitDate === getYesterdayKey()) {
+      yesterdayProfitNow = user.todayProfit || 0;
+    }
+
     res.json({
       success: true,
       user: {
@@ -349,8 +445,14 @@ exports.getMyProfile = async (req, res) => {
         profilePhoto: user.profilePhoto,
         balance: user.balance || 0,
         totalBalance: user.totalBalance || 0,
-        todayProfit: user.todayProfit || 0,
+        // Date badal gayi (12 baje ke baad) to aaj ka profit 0, kal wala yesterday me
+        todayProfit: todayProfitNow,
+        yesterdayProfit: yesterdayProfitNow,
+        // Order profit kabhi reset nahi hota (total)
+        orderProfit: user.orderProfit || 0,
         rewardBalance: user.rewardBalance || 0,
+        // Purane users (jinke paas field nahi) ke liye bhi 100 dikhega
+        creditScore: user.creditScore ?? DEFAULT_CREDIT_SCORE,
         availableSpins: spinInfo.availableSpins,
         vipLevel: spinInfo.vipLevel,
         totalDeposits: spinInfo.totalDeposits,
@@ -359,6 +461,10 @@ exports.getMyProfile = async (req, res) => {
         totalOrders: user.totalOrders || 0,
         hasOrders: !!hasOrders,
         wallet,
+        // Withdraw password ka hash kabhi nahi bhejte.
+        // withdrawalDetails ab platform-wise array: [{ method, name, number, createdAt }]
+        withdrawalDetails: user.getWithdrawWallets().map(toPublicWallet),
+        hasWithdrawPassword: user.getWithdrawWallets().length > 0,
         isAdmin: user.isAdmin,
         role: user.role,
         createdAt: user.createdAt
@@ -734,6 +840,228 @@ exports.updatePhone = async (req, res) => {
     }
 
     console.error("Update phone error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Server error"
+    });
+  }
+};
+
+// =============================
+//   SAVE WITHDRAWAL DETAILS (platform-wise)
+//   Method (bkash/nagad/rocket/upay) + Name + Mobile wallet number + Withdraw password
+//   Har platform ek baar hi save hota hai (change ke liye support)
+// =============================
+exports.saveWithdrawalDetails = async (req, res) => {
+  try {
+    const method = String(req.body.method || "").trim().toLowerCase();
+    const cleanName = String(req.body.name || "").trim();
+    const cleanNumber = String(req.body.number || "")
+      .trim()
+      .replace(/[\s-]/g, "");
+    const password = String(req.body.withdrawPassword || "");
+
+    if (!WITHDRAW_METHODS.includes(method)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid withdrawal method"
+      });
+    }
+
+    if (cleanName.length < 2) {
+      return res.status(400).json({
+        success: false,
+        message: "Name is required"
+      });
+    }
+
+    if (cleanName.length > 50) {
+      return res.status(400).json({
+        success: false,
+        message: "Name cannot exceed 50 characters"
+      });
+    }
+
+    if (!PHONE_REGEX.test(cleanNumber)) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter a valid mobile wallet number"
+      });
+    }
+
+    if (password.length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: "Withdraw password must be at least 6 characters"
+      });
+    }
+
+    if (password.length > 100) {
+      return res.status(400).json({
+        success: false,
+        message: "Password is too long"
+      });
+    }
+
+    // Ye platform already saved hai? (purana legacy wallet bhi count hota hai)
+    const existing = await User.findById(req.user.id).select(
+      "withdrawalDetails withdrawalWallets +withdrawPasswordHash"
+    );
+
+    if (
+      existing &&
+      existing.getWithdrawWallets().some((w) => w.method === method)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Withdrawal details already saved. Contact support to change."
+      });
+    }
+
+    const hash = await bcrypt.hash(password, 10);
+    const entry = {
+      method,
+      name: cleanName,
+      number: cleanNumber,
+      passwordHash: hash,
+      createdAt: new Date()
+    };
+
+    // Atomic: sirf tab save hoga jab ye platform abhi tak save nahi hai
+    const updated = await User.findOneAndUpdate(
+      {
+        _id: req.user.id,
+        withdrawalWallets: { $not: { $elemMatch: { method } } }
+      },
+      { $push: { withdrawalWallets: entry } },
+      { new: true, runValidators: true }
+    );
+
+    if (!updated) {
+      const exists = await User.exists({ _id: req.user.id });
+
+      return res.status(exists ? 400 : 404).json({
+        success: false,
+        message: exists
+          ? "Withdrawal details already saved. Contact support to change."
+          : "User not found"
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: "Withdrawal details saved successfully",
+      withdrawalDetails: toPublicWallet(entry)
+    });
+
+  } catch (error) {
+    console.error("Save withdrawal details error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Server error"
+    });
+  }
+};
+
+// =============================
+//   CHANGE WITHDRAWAL PASSWORD (platform-wise)
+//   (Settings > Security > Withdrawal Password)
+//   PUT /auth/withdraw-password  { method, currentPassword, newPassword }
+// =============================
+exports.changeWithdrawPassword = async (req, res) => {
+  try {
+    const method = String(req.body.method || "").trim().toLowerCase();
+    const currentPassword = String(req.body.currentPassword || "");
+    const newPassword = String(req.body.newPassword || "");
+
+    if (!WITHDRAW_METHODS.includes(method)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid withdrawal method"
+      });
+    }
+
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({
+        success: false,
+        message: "Please fill in all fields"
+      });
+    }
+
+    if (newPassword.length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: "Withdraw password must be at least 6 characters"
+      });
+    }
+
+    if (newPassword.length > 100) {
+      return res.status(400).json({
+        success: false,
+        message: "Password is too long"
+      });
+    }
+
+    if (newPassword === currentPassword) {
+      return res.status(400).json({
+        success: false,
+        message: "New password must be different from the current password"
+      });
+    }
+
+    const user = await User.findById(req.user.id).select(
+      "withdrawalDetails withdrawalWallets +withdrawPasswordHash +withdrawalWallets.passwordHash"
+    );
+
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found"
+      });
+    }
+
+    const wallet = user.getWithdrawWallets().find((w) => w.method === method);
+
+    if (!wallet || !wallet.passwordHash) {
+      return res.status(400).json({
+        success: false,
+        message: "This wallet is not linked. Please link it first"
+      });
+    }
+
+    const isMatch = await bcrypt.compare(currentPassword, wallet.passwordHash);
+
+    if (!isMatch) {
+      return res.status(400).json({
+        success: false,
+        message: "Current password is incorrect"
+      });
+    }
+
+    const hash = await bcrypt.hash(newPassword, 10);
+
+    if (wallet.legacy) {
+      // Purana single wallet (legacy) - uska hash update
+      await User.updateOne(
+        { _id: req.user.id },
+        { $set: { withdrawPasswordHash: hash } }
+      );
+    } else {
+      await User.updateOne(
+        { _id: req.user.id, "withdrawalWallets.method": method },
+        { $set: { "withdrawalWallets.$.passwordHash": hash } }
+      );
+    }
+
+    return res.json({
+      success: true,
+      message: "Withdrawal password changed successfully"
+    });
+
+  } catch (error) {
+    console.error("Change withdrawal password error:", error);
 
     res.status(500).json({
       success: false,
